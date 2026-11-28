@@ -5,8 +5,11 @@ package oauth2_test
 
 import (
 	"context"
+	"io"
 	"net/http"
+	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -228,6 +231,160 @@ func TestDeviceTokenRequest(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDeviceTokenReplayRevokesIssuedTokens(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	reg := testhelpers.NewRegistryMemory(t)
+	_, adminTS := testhelpers.NewOAuth2Server(ctx, t, reg)
+
+	secret := uuid.New()
+	c := &client.Client{
+		ID:                      "device-replay-client",
+		Secret:                  secret,
+		GrantTypes:              []string{string(fosite.GrantTypeDeviceCode), string(fosite.GrantTypeRefreshToken)},
+		Scope:                   "hydra offline",
+		Audience:                []string{"https://api.ory.sh/"},
+		TokenEndpointAuthMethod: "client_secret_post",
+	}
+	require.NoError(t, reg.ClientManager().CreateClient(ctx, c))
+
+	oauthClient := &oauth2.Config{
+		ClientID:     c.GetID(),
+		ClientSecret: secret,
+		Endpoint: oauth2.Endpoint{
+			DeviceAuthURL: reg.Config().OAuth2DeviceAuthorisationURL(ctx).String(),
+			TokenURL:      reg.Config().OAuth2TokenURL(ctx).String(),
+			AuthStyle:     oauth2.AuthStyleInParams,
+		},
+		Scopes: strings.Split(c.Scope, " "),
+	}
+
+	code, signature, err := reg.DeviceCodeStrategy().GenerateDeviceCode(ctx)
+	require.NoError(t, err)
+	_, userCodeSignature, err := reg.UserCodeStrategy().GenerateUserCode(ctx)
+	require.NoError(t, err)
+
+	authreq := &fosite.DeviceRequest{
+		UserCodeState: fosite.UserCodeAccepted,
+		Request: fosite.Request{
+			ID:             uuid.New(),
+			Client:         c,
+			RequestedScope: []string{"hydra", "offline"},
+			GrantedScope:   []string{"hydra", "offline"},
+			Session: &hydraoauth2.Session{
+				DefaultSession: &openid.DefaultSession{
+					Claims: &jwt.IDTokenClaims{Subject: "hydra"},
+					ExpiresAt: map[fosite.TokenType]time.Time{
+						fosite.DeviceCode: time.Now().Add(time.Hour).UTC(),
+					},
+				},
+			},
+			RequestedAt: time.Now().UTC(),
+		},
+	}
+	require.NoError(t, reg.OAuth2Storage().CreateDeviceAuthSession(ctx, signature, userCodeSignature, authreq))
+
+	deviceResponse := &oauth2.DeviceAuthResponse{DeviceCode: code, Interval: 1}
+	token, err := oauthClient.DeviceAccessToken(ctx, deviceResponse)
+	require.NoError(t, err)
+	require.NotEmpty(t, token.AccessToken)
+	require.NotEmpty(t, token.RefreshToken)
+
+	_, err = oauthClient.DeviceAccessToken(ctx, deviceResponse)
+	var retrieveErr *oauth2.RetrieveError
+	require.ErrorAs(t, err, &retrieveErr)
+	require.Equal(t, "invalid_grant", retrieveErr.ErrorCode)
+
+	assert.False(t, testhelpers.IntrospectToken(t, token.AccessToken, adminTS).Get("active").Bool())
+
+	token.Expiry = token.Expiry.Add(-24 * time.Hour)
+	_, err = oauthClient.TokenSource(ctx, token).Token()
+	require.Error(t, err)
+}
+
+func TestDeviceTokenConcurrentExchangeOnlyOneSucceeds(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	reg := testhelpers.NewRegistryMemory(t)
+	testhelpers.NewOAuth2Server(ctx, t, reg)
+
+	secret := uuid.New()
+	c := &client.Client{
+		ID:                      "device-concurrent-client",
+		Secret:                  secret,
+		GrantTypes:              []string{string(fosite.GrantTypeDeviceCode), string(fosite.GrantTypeRefreshToken)},
+		Scope:                   "hydra offline",
+		Audience:                []string{"https://api.ory.sh/"},
+		TokenEndpointAuthMethod: "client_secret_post",
+	}
+	require.NoError(t, reg.ClientManager().CreateClient(ctx, c))
+
+	code, signature, err := reg.DeviceCodeStrategy().GenerateDeviceCode(ctx)
+	require.NoError(t, err)
+	_, userCodeSignature, err := reg.UserCodeStrategy().GenerateUserCode(ctx)
+	require.NoError(t, err)
+
+	authreq := &fosite.DeviceRequest{
+		UserCodeState: fosite.UserCodeAccepted,
+		Request: fosite.Request{
+			ID:             uuid.New(),
+			Client:         c,
+			RequestedScope: []string{"hydra", "offline"},
+			GrantedScope:   []string{"hydra", "offline"},
+			Session: &hydraoauth2.Session{
+				DefaultSession: &openid.DefaultSession{
+					Claims: &jwt.IDTokenClaims{Subject: "hydra"},
+					ExpiresAt: map[fosite.TokenType]time.Time{
+						fosite.DeviceCode: time.Now().Add(time.Hour).UTC(),
+					},
+				},
+			},
+			RequestedAt: time.Now().UTC(),
+		},
+	}
+	require.NoError(t, reg.OAuth2Storage().CreateDeviceAuthSession(ctx, signature, userCodeSignature, authreq))
+
+	form := url.Values{
+		"grant_type":    {string(fosite.GrantTypeDeviceCode)},
+		"device_code":   {code},
+		"client_id":     {c.GetID()},
+		"client_secret": {secret},
+	}
+
+	statuses := make(chan int, 2)
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res, err := http.PostForm(reg.Config().OAuth2TokenURL(ctx).String(), form)
+			if err != nil {
+				statuses <- 0
+				return
+			}
+			defer res.Body.Close() //nolint:errcheck
+			_, _ = io.Copy(io.Discard, res.Body)
+			statuses <- res.StatusCode
+		}()
+	}
+	wg.Wait()
+	close(statuses)
+
+	successes, failures := 0, 0
+	for status := range statuses {
+		switch status {
+		case http.StatusOK:
+			successes++
+		case http.StatusBadRequest:
+			failures++
+		}
+	}
+	assert.Equal(t, 1, successes)
+	assert.Equal(t, 1, failures)
 }
 
 func TestDeviceCodeWithDefaultStrategy(t *testing.T) {

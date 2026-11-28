@@ -68,8 +68,12 @@ func (c *DeviceCodeTokenEndpointHandler) PopulateTokenEndpointResponse(ctx conte
 
 	ar, err := c.session(ctx, requester, signature)
 	if err != nil {
+		if ar != nil && (errors.Is(err, fosite.ErrInvalidatedAuthorizeCode) || errors.Is(err, fosite.ErrInvalidatedDeviceCode)) {
+			return c.revokeTokens(ctx, ar.GetID())
+		}
 		return errorsx.WithStack(fosite.ErrServerError.WithWrap(err).WithDebug(err.Error()))
 	}
+	requester.SetID(ar.GetID())
 
 	if err := c.Strategy.DeviceCodeStrategy().ValidateDeviceCode(ctx, ar, code); err != nil {
 		return errorsx.WithStack(err)
@@ -96,8 +100,18 @@ func (c *DeviceCodeTokenEndpointHandler) PopulateTokenEndpointResponse(ctx conte
 		}
 	}
 
+	var replayHint, replayDebug string
+	replayed := false
 	err = c.Storage.Transaction(ctx, func(ctx context.Context) error {
 		if err := c.Storage.DeviceAuthStorage().InvalidateDeviceCodeSession(ctx, signature); err != nil {
+			if errors.Is(err, fosite.ErrInvalidatedDeviceCode) {
+				// Another request already exchanged this device code. Revoke the
+				// token set associated with the original request and do not issue
+				// a second one.
+				replayed = true
+				replayHint, replayDebug = c.revokeTokensForRequest(ctx, ar.GetID())
+				return nil
+			}
 			return err
 		}
 		if err := c.Storage.AccessTokenStorage().CreateAccessTokenSession(ctx, accessTokenSignature, requester.Sanitize([]string{})); err != nil {
@@ -112,6 +126,9 @@ func (c *DeviceCodeTokenEndpointHandler) PopulateTokenEndpointResponse(ctx conte
 	})
 	if err != nil {
 		return errors.WithStack(fosite.ErrServerError.WithWrap(err).WithDebug(err.Error()))
+	}
+	if replayed {
+		return errorsx.WithStack(fosite.ErrInvalidGrant.WithHint(replayHint).WithDebug(replayDebug))
 	}
 
 	lifeSpan := fosite.GetEffectiveLifespan(requester.GetClient(), c.getGrantType(requester), fosite.AccessToken, c.Config.GetAccessTokenLifespan(ctx))
@@ -148,7 +165,7 @@ func (c *DeviceCodeTokenEndpointHandler) HandleTokenEndpointRequest(ctx context.
 	var ar fosite.DeviceRequester
 	if ar, err = c.session(ctx, requester, signature); err != nil {
 		if ar != nil && (errors.Is(err, fosite.ErrInvalidatedAuthorizeCode) || errors.Is(err, fosite.ErrInvalidatedDeviceCode)) {
-			return c.revokeTokens(ctx, requester.GetID())
+			return c.revokeTokens(ctx, ar.GetID())
 		}
 
 		return err
@@ -205,20 +222,25 @@ func (c *DeviceCodeTokenEndpointHandler) canIssueRefreshToken(ctx context.Contex
 }
 
 func (c *DeviceCodeTokenEndpointHandler) revokeTokens(ctx context.Context, reqId string) error {
-	hint := "The authorization code has already been used."
-	var debug strings.Builder
+	hint, debug := c.revokeTokensForRequest(ctx, reqId)
+	return errorsx.WithStack(fosite.ErrInvalidGrant.WithHint(hint).WithDebug(debug))
+}
+
+func (c *DeviceCodeTokenEndpointHandler) revokeTokensForRequest(ctx context.Context, reqId string) (hint, debug string) {
+	hint = "The authorization code has already been used."
+	var debugBuilder strings.Builder
 
 	revokeAndAppendErr := func(tokenType string, revokeFunc func(context.Context, string) error) {
 		if err := revokeFunc(ctx, reqId); err != nil {
 			hint += fmt.Sprintf(" Additionally, an error occurred during processing the %s token revocation.", tokenType)
-			debug.WriteString(fmt.Sprintf("Revocation of %s token lead to error %s.", tokenType, err.Error()))
+			debugBuilder.WriteString(fmt.Sprintf("Revocation of %s token lead to error %s.", tokenType, err.Error()))
 		}
 	}
 
 	revokeAndAppendErr("access", c.Storage.TokenRevocationStorage().RevokeAccessToken)
 	revokeAndAppendErr("refresh", c.Storage.TokenRevocationStorage().RevokeRefreshToken)
 
-	return errorsx.WithStack(fosite.ErrInvalidGrant.WithHint(hint).WithDebug(debug.String()))
+	return hint, debugBuilder.String()
 }
 
 func (c DeviceCodeTokenEndpointHandler) deviceCode(ctx context.Context, requester fosite.AccessRequester) (code string, signature string, err error) {

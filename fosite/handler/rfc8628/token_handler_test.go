@@ -611,6 +611,90 @@ func TestDeviceUserCode_PopulateTokenEndpointResponse(t *testing.T) {
 	}
 }
 
+func TestDeviceUserCode_ReplayRevokesIssuedTokens(t *testing.T) {
+	ctx := context.Background()
+	store := storage.NewMemoryStore()
+	config := &fosite.Config{
+		ScopeStrategy:             fosite.HierarchicScopeStrategy,
+		AudienceMatchingStrategy:  fosite.DefaultAudienceMatchingStrategy,
+		AccessTokenLifespan:       time.Minute,
+		RefreshTokenLifespan:      time.Hour,
+		DeviceAndUserCodeLifespan: time.Minute,
+	}
+	h := rfc8628.DeviceCodeTokenEndpointHandler{
+		Strategy: &mockDeviceCodeStrategyProvider{
+			deviceRateLimitStrategy: &RFC8628HMACSHAStrategy,
+			deviceCodeStrategy:      &RFC8628HMACSHAStrategy,
+			userCodeStrategy:        &RFC8628HMACSHAStrategy,
+			coreStrategy:            hmacshaStrategyOAuth,
+		},
+		Storage: store,
+		Config:  config,
+	}
+
+	const requestID = "device-request-id"
+	client := &fosite.DefaultClient{
+		ID:         "foo",
+		GrantTypes: []string{string(fosite.GrantTypeDeviceCode), string(fosite.GrantTypeRefreshToken)},
+	}
+	authRequest := &fosite.DeviceRequest{
+		UserCodeState: fosite.UserCodeAccepted,
+		Request: fosite.Request{
+			ID:             requestID,
+			Client:         client,
+			RequestedScope: fosite.Arguments{"foo", "offline"},
+			GrantedScope:   fosite.Arguments{"foo", "offline"},
+			Session: &fosite.DefaultSession{
+				ExpiresAt: map[fosite.TokenType]time.Time{
+					fosite.DeviceCode: time.Now().Add(time.Hour),
+				},
+			},
+			RequestedAt: time.Now().UTC(),
+		},
+	}
+
+	code, signature, err := RFC8628HMACSHAStrategy.GenerateDeviceCode(ctx)
+	require.NoError(t, err)
+	_, userCodeSignature, err := RFC8628HMACSHAStrategy.GenerateUserCode(ctx)
+	require.NoError(t, err)
+	require.NoError(t, store.CreateDeviceAuthSession(ctx, signature, userCodeSignature, authRequest))
+
+	newAccessRequest := func() *fosite.AccessRequest {
+		return &fosite.AccessRequest{
+			GrantTypes: fosite.Arguments{string(fosite.GrantTypeDeviceCode)},
+			Request: fosite.Request{
+				Client:      client,
+				Session:     &fosite.DefaultSession{},
+				RequestedAt: time.Now().UTC(),
+				Form:        url.Values{"device_code": {code}},
+			},
+		}
+	}
+
+	first := newAccessRequest()
+	require.NoError(t, h.HandleTokenEndpointRequest(ctx, first))
+	response := fosite.NewAccessResponse()
+	require.NoError(t, h.PopulateTokenEndpointResponse(ctx, first, response))
+	require.NotEmpty(t, response.AccessToken)
+	require.NotEmpty(t, response.GetExtra("refresh_token"))
+
+	second := newAccessRequest()
+	err = h.HandleTokenEndpointRequest(ctx, second)
+	require.ErrorIs(t, err, fosite.ErrInvalidGrant)
+
+	_, err = store.GetAccessTokenSession(ctx, hmacshaStrategyOAuth.AccessTokenSignature(ctx, response.AccessToken), nil)
+	require.ErrorIs(t, err, fosite.ErrNotFound)
+
+	refreshToken, ok := response.GetExtra("refresh_token").(string)
+	require.True(t, ok)
+	_, err = store.GetRefreshTokenSession(ctx, hmacshaStrategyOAuth.RefreshTokenSignature(ctx, refreshToken), nil)
+	require.ErrorIs(t, err, fosite.ErrInactiveToken)
+
+	invalidated, err := store.GetDeviceCodeSession(ctx, signature, nil)
+	require.ErrorIs(t, err, fosite.ErrInvalidatedDeviceCode)
+	require.Equal(t, requestID, invalidated.GetID())
+}
+
 func TestDeviceUserCodeTransactional_HandleTokenEndpointRequest(t *testing.T) {
 	var mockTransactional *internal.MockTransactional
 

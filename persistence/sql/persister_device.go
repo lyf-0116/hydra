@@ -190,7 +190,7 @@ func (p *Persister) GetDeviceCodeSession(ctx context.Context, signature string, 
 		if err != nil {
 			return nil, err
 		}
-		return fr, errors.WithStack(fosite.ErrInactiveToken)
+		return fr, errors.WithStack(fosite.ErrInvalidatedDeviceCode)
 	}
 
 	return r.toRequest(ctx, session, p)
@@ -201,11 +201,38 @@ func (p *Persister) InvalidateDeviceCodeSession(ctx context.Context, signature s
 	ctx, span := p.r.Tracer(ctx).Tracer().Start(ctx, "persistence.sql.InvalidateDeviceCodeSession")
 	defer otelx.End(span, &err)
 
+	r := DeviceRequestSQL{}
+	if err := p.QueryWithNetwork(ctx).Where("device_code_signature = ?", signature).First(&r); errors.Is(err, sql.ErrNoRows) {
+		return errors.WithStack(fosite.ErrNotFound)
+	} else if err != nil {
+		return sqlcon.HandleError(err)
+	}
+	if !r.DeviceCodeActive {
+		return errors.WithStack(fosite.ErrInvalidatedDeviceCode)
+	}
+
 	/* #nosec G201 table is static */
-	return sqlcon.HandleError(
-		p.QueryWithNetwork(ctx).
-			Where("device_code_signature = ?", signature).
-			Delete(DeviceRequestSQL{}))
+	count, err := p.Connection(ctx).RawQuery(
+		fmt.Sprintf(
+			"UPDATE %s SET device_code_active = false, expires_at = ? WHERE device_code_signature = ? AND nid = ? AND device_code_active = true",
+			sqlTableDeviceAuthCodes,
+		),
+		// We don't expire immediately, but in 30 minutes to avoid prematurely removing
+		// rows while they may still be needed (e.g. for reuse detection).
+		newUsedExpiry(),
+		signature,
+		p.NetworkID(ctx),
+	).ExecWithCount()
+	if err != nil {
+		return sqlcon.HandleError(err)
+	}
+	if count > 0 {
+		return nil
+	}
+
+	// The row existed before the update, so no affected rows means another
+	// request won the race and invalidated it first.
+	return errors.WithStack(fosite.ErrInvalidatedDeviceCode)
 }
 
 // GetUserCodeSession returns a user code session from the database. Implements FositeStorer.
@@ -229,7 +256,7 @@ func (p *Persister) GetUserCodeSession(ctx context.Context, signature string, se
 		return nil, err
 	}
 
-	if r.UserCodeState != fosite.UserCodeUnused {
+	if !r.DeviceCodeActive || r.UserCodeState != fosite.UserCodeUnused {
 		return fr, errors.WithStack(fosite.ErrInactiveToken)
 	}
 
@@ -253,7 +280,7 @@ func (p *Persister) GetDeviceCodeSessionByRequestID(ctx context.Context, request
 		if err != nil {
 			return nil, "", err
 		}
-		return fr, r.ID, errors.WithStack(fosite.ErrInactiveToken)
+		return fr, r.ID, errors.WithStack(fosite.ErrInvalidatedDeviceCode)
 	}
 
 	fr, err := r.toRequest(ctx, session, p)

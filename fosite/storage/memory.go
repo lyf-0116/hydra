@@ -47,15 +47,16 @@ type DeviceAuthPair struct {
 }
 
 type MemoryStore struct {
-	Clients         map[string]fosite.Client
-	AuthorizeCodes  map[string]StoreAuthorizeCode
-	IDSessions      map[string]fosite.Requester
-	AccessTokens    map[string]fosite.Requester
-	RefreshTokens   map[string]StoreRefreshToken
-	DeviceAuths     map[string]fosite.DeviceRequester
-	PKCES           map[string]fosite.Requester
-	Users           map[string]MemoryUserRelation
-	BlacklistedJTIs map[string]time.Time
+	Clients          map[string]fosite.Client
+	AuthorizeCodes   map[string]StoreAuthorizeCode
+	IDSessions       map[string]fosite.Requester
+	AccessTokens     map[string]fosite.Requester
+	RefreshTokens    map[string]StoreRefreshToken
+	DeviceAuths      map[string]fosite.DeviceRequester
+	DeviceCodeActive map[string]bool
+	PKCES            map[string]fosite.Requester
+	Users            map[string]MemoryUserRelation
+	BlacklistedJTIs  map[string]time.Time
 	// In-memory request ID to token signatures
 	AccessTokenRequestIDs  map[string]string
 	RefreshTokenRequestIDs map[string]string
@@ -89,6 +90,7 @@ func NewMemoryStore() *MemoryStore {
 		AccessTokens:           make(map[string]fosite.Requester),
 		RefreshTokens:          make(map[string]StoreRefreshToken),
 		DeviceAuths:            make(map[string]fosite.DeviceRequester),
+		DeviceCodeActive:       make(map[string]bool),
 		PKCES:                  make(map[string]fosite.Requester),
 		Users:                  make(map[string]MemoryUserRelation),
 		AccessTokenRequestIDs:  make(map[string]string),
@@ -204,6 +206,7 @@ func NewExampleStore() *MemoryStore {
 		RefreshTokens:          map[string]StoreRefreshToken{},
 		PKCES:                  map[string]fosite.Requester{},
 		DeviceAuths:            make(map[string]fosite.DeviceRequester),
+		DeviceCodeActive:       make(map[string]bool),
 		AccessTokenRequestIDs:  map[string]string{},
 		RefreshTokenRequestIDs: map[string]string{},
 		DeviceCodesRequestIDs:  make(map[string]DeviceAuthPair),
@@ -591,8 +594,12 @@ func (s *MemoryStore) CreateDeviceAuthSession(_ context.Context, deviceCodeSigna
 	s.deviceAuthsMutex.Lock()
 	defer s.deviceAuthsMutex.Unlock()
 
+	if s.DeviceCodeActive == nil {
+		s.DeviceCodeActive = make(map[string]bool)
+	}
 	s.DeviceAuths[deviceCodeSignature] = req
 	s.DeviceAuths[userCodeSignature] = req
+	s.DeviceCodeActive[deviceCodeSignature] = true
 	s.DeviceCodesRequestIDs[req.GetID()] = DeviceAuthPair{d: deviceCodeSignature, u: userCodeSignature}
 	return nil
 }
@@ -606,6 +613,9 @@ func (s *MemoryStore) GetDeviceCodeSession(_ context.Context, signature string, 
 	if !ok {
 		return nil, fosite.ErrNotFound
 	}
+	if active, ok := s.DeviceCodeActive[signature]; ok && !active {
+		return rel, fosite.ErrInvalidatedDeviceCode
+	}
 	return rel, nil
 }
 
@@ -614,7 +624,16 @@ func (s *MemoryStore) InvalidateDeviceCodeSession(_ context.Context, code string
 	s.deviceAuthsMutex.Lock()
 	defer s.deviceAuthsMutex.Unlock()
 
-	delete(s.DeviceAuths, code)
+	if _, ok := s.DeviceAuths[code]; !ok {
+		return fosite.ErrNotFound
+	}
+	if s.DeviceCodeActive == nil {
+		s.DeviceCodeActive = make(map[string]bool)
+	}
+	if active, ok := s.DeviceCodeActive[code]; ok && !active {
+		return fosite.ErrInvalidatedDeviceCode
+	}
+	s.DeviceCodeActive[code] = false
 	return nil
 }
 
