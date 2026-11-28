@@ -89,6 +89,21 @@ func (c *RefreshTokenGrantHandler) HandleTokenEndpointRequest(ctx context.Contex
 		return errorsx.WithStack(fosite.ErrInvalidGrant.WithHint("The OAuth 2.0 Client ID from this request does not match the ID during the initial token issuance."))
 	}
 
+	// The client's token endpoint authentication method must not have changed since the refresh token
+	// chain was issued. Otherwise a refresh token that leaked while the client was still confidential
+	// could be exchanged without a secret after the client was turned into a public client. Sessions
+	// issued before this check was introduced do not record a method and are exempt.
+	if session, ok := originalRequest.GetSession().(fosite.TokenEndpointAuthMethodSession); ok {
+		if issued, current := session.GetTokenEndpointAuthMethod(), fosite.TokenEndpointAuthMethodForClient(request.GetClient()); issued != "" && issued != current {
+			if rErr := c.revokeRefreshTokenChain(ctx, signature, originalRequest); rErr != nil {
+				return errorsx.WithStack(rErr)
+			}
+
+			return errorsx.WithStack(fosite.ErrInvalidGrant.
+				WithHintf("The OAuth 2.0 Client's token endpoint authentication method changed from '%s' to '%s' since the refresh token was issued. The refresh token chain has been revoked.", issued, current))
+		}
+	}
+
 	request.SetID(originalRequest.GetID())
 	request.SetSession(originalRequest.GetSession().Clone())
 	request.SetRequestedScopes(originalRequest.GetRequestedScopes())
@@ -177,6 +192,12 @@ func (c *RefreshTokenGrantHandler) PopulateTokenEndpointResponse(ctx context.Con
 //	attempt the valid refresh token and the access authorization
 //	associated with it are both revoked.
 func (c *RefreshTokenGrantHandler) handleRefreshTokenReuse(ctx context.Context, signature string, req fosite.Requester) error {
+	return c.revokeRefreshTokenChain(ctx, signature, req)
+}
+
+// revokeRefreshTokenChain deletes the used refresh token and revokes all tokens
+// that were issued in the same token chain (identified by the request ID).
+func (c *RefreshTokenGrantHandler) revokeRefreshTokenChain(ctx context.Context, signature string, req fosite.Requester) error {
 	err := c.Storage.Transaction(ctx, func(ctx context.Context) error {
 		if err := c.Storage.RefreshTokenStorage().DeleteRefreshTokenSession(ctx, signature); err != nil {
 			return err

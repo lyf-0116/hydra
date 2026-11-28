@@ -37,6 +37,7 @@ func TestRefreshFlow_HandleTokenEndpointRequest(t *testing.T) {
 		t.Run("strategy="+k, func(t *testing.T) {
 			store := storage.NewMemoryStore()
 			var handler *oauth2.RefreshTokenGrantHandler
+			var revokedChainSig string
 			for _, c := range []struct {
 				description string
 				setup       func(config *fosite.Config)
@@ -312,6 +313,116 @@ func TestRefreshFlow_HandleTokenEndpointRequest(t *testing.T) {
 						require.NoError(t, err)
 					},
 					expectErr: fosite.ErrInvalidGrant,
+				},
+				{
+					description: "should fail and revoke the token chain because the client was turned into a public client after issuance",
+					setup: func(config *fosite.Config) {
+						areq.GrantTypes = fosite.Arguments{"refresh_token"}
+						areq.Client = &fosite.DefaultOpenIDConnectClient{
+							DefaultClient: &fosite.DefaultClient{
+								ID:         "foo",
+								Public:     true,
+								GrantTypes: fosite.Arguments{"refresh_token"},
+								Scopes:     []string{"foo", "bar", "offline"},
+							},
+							TokenEndpointAuthMethod: "none",
+						}
+
+						token, sig, err := strategy.GenerateRefreshToken(context.Background(), nil)
+						require.NoError(t, err)
+
+						areq.Form.Add("refresh_token", token)
+						revokedChainSig = sig
+						err = store.CreateRefreshTokenSession(context.Background(), sig, "", &fosite.Request{
+							ID:             "issued-while-confidential",
+							Client:         areq.Client,
+							GrantedScope:   fosite.Arguments{"foo", "offline"},
+							RequestedScope: fosite.Arguments{"foo", "bar", "offline"},
+							Session: &fosite.DefaultSession{
+								Subject:                 "othersub",
+								TokenEndpointAuthMethod: "client_secret_basic",
+							},
+							Form:        url.Values{"foo": []string{"bar"}},
+							RequestedAt: time.Now().UTC().Add(-time.Hour).Round(time.Hour),
+						})
+						require.NoError(t, err)
+					},
+					expectErr: fosite.ErrInvalidGrant,
+					expect: func(t *testing.T) {
+						_, err := store.GetRefreshTokenSession(context.Background(), revokedChainSig, &fosite.DefaultSession{})
+						require.ErrorIs(t, err, fosite.ErrNotFound, "the refresh token chain must have been revoked")
+					},
+				},
+				{
+					description: "should pass for a public client using a token that was issued to a public client",
+					setup: func(config *fosite.Config) {
+						areq.GrantTypes = fosite.Arguments{"refresh_token"}
+						areq.Client = &fosite.DefaultOpenIDConnectClient{
+							DefaultClient: &fosite.DefaultClient{
+								ID:         "foo",
+								Public:     true,
+								GrantTypes: fosite.Arguments{"refresh_token"},
+								Scopes:     []string{"foo", "bar", "offline"},
+							},
+							TokenEndpointAuthMethod: "none",
+						}
+
+						token, sig, err := strategy.GenerateRefreshToken(context.Background(), nil)
+						require.NoError(t, err)
+
+						areq.Form.Add("refresh_token", token)
+						err = store.CreateRefreshTokenSession(context.Background(), sig, "", &fosite.Request{
+							ID:             "issued-to-public-client",
+							Client:         areq.Client,
+							GrantedScope:   fosite.Arguments{"foo", "offline"},
+							RequestedScope: fosite.Arguments{"foo", "bar", "offline"},
+							Session: &fosite.DefaultSession{
+								Subject:                 "othersub",
+								TokenEndpointAuthMethod: "none",
+							},
+							Form:        url.Values{"foo": []string{"bar"}},
+							RequestedAt: time.Now().UTC().Add(-time.Hour).Round(time.Hour),
+						})
+						require.NoError(t, err)
+					},
+					expect: func(t *testing.T) {
+						assert.Equal(t, fosite.Arguments{"foo", "offline"}, areq.GrantedScope)
+						assert.Equal(t, fosite.Arguments{"foo", "bar", "offline"}, areq.RequestedScope)
+						assert.Equal(t, "issued-to-public-client", areq.GetID())
+					},
+				},
+				{
+					description: "should pass for a legacy session without a recorded token endpoint auth method",
+					setup: func(config *fosite.Config) {
+						areq.GrantTypes = fosite.Arguments{"refresh_token"}
+						areq.Client = &fosite.DefaultOpenIDConnectClient{
+							DefaultClient: &fosite.DefaultClient{
+								ID:         "foo",
+								Public:     true,
+								GrantTypes: fosite.Arguments{"refresh_token"},
+								Scopes:     []string{"foo", "bar", "offline"},
+							},
+							TokenEndpointAuthMethod: "none",
+						}
+
+						token, sig, err := strategy.GenerateRefreshToken(context.Background(), nil)
+						require.NoError(t, err)
+
+						areq.Form.Add("refresh_token", token)
+						err = store.CreateRefreshTokenSession(context.Background(), sig, "", &fosite.Request{
+							ID:             "legacy-session",
+							Client:         areq.Client,
+							GrantedScope:   fosite.Arguments{"foo", "offline"},
+							RequestedScope: fosite.Arguments{"foo", "bar", "offline"},
+							Session:        &fosite.DefaultSession{Subject: "othersub"},
+							Form:           url.Values{"foo": []string{"bar"}},
+							RequestedAt:    time.Now().UTC().Add(-time.Hour).Round(time.Hour),
+						})
+						require.NoError(t, err)
+					},
+					expect: func(t *testing.T) {
+						assert.Equal(t, "legacy-session", areq.GetID())
+					},
 				},
 			} {
 				t.Run("case="+c.description, func(t *testing.T) {

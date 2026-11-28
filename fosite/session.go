@@ -34,10 +34,11 @@ type Session interface {
 
 // DefaultSession is a default implementation of the session interface.
 type DefaultSession struct {
-	ExpiresAt map[TokenType]time.Time `json:"expires_at"`
-	Username  string                  `json:"username"`
-	Subject   string                  `json:"subject"`
-	Extra     map[string]interface{}  `json:"extra"`
+	ExpiresAt               map[TokenType]time.Time `json:"expires_at"`
+	Username                string                  `json:"username"`
+	Subject                 string                  `json:"subject"`
+	Extra                   map[string]interface{}  `json:"extra"`
+	TokenEndpointAuthMethod string                  `json:"token_endpoint_auth_method,omitempty"`
 }
 
 func (s *DefaultSession) SetExpiresAt(key TokenType, exp time.Time) {
@@ -101,4 +102,34 @@ func (s *DefaultSession) GetExtraClaims() map[string]interface{} {
 	}
 
 	return s.Extra
+}
+
+// TokenEndpointAuthMethodSession is an optional session interface that records the
+// token endpoint authentication method of the client at the time a token was issued.
+//
+// The recorded method is verified when a refresh token is used: if the client's
+// token endpoint authentication method changed since the refresh token chain was
+// issued (for example because a confidential client was turned into a public
+// client), the chain is rejected and revoked. Sessions that predate this record
+// return an empty method and are exempt from the check.
+type TokenEndpointAuthMethodSession interface {
+	// GetTokenEndpointAuthMethod returns the token endpoint authentication method
+	// recorded when the token was issued, or an empty string if none was recorded.
+	GetTokenEndpointAuthMethod() string
+
+	// SetTokenEndpointAuthMethod records the token endpoint authentication method.
+	SetTokenEndpointAuthMethod(method string)
+}
+
+// GetTokenEndpointAuthMethod implements TokenEndpointAuthMethodSession for DefaultSession.
+func (s *DefaultSession) GetTokenEndpointAuthMethod() string {
+	if s == nil {
+		return ""
+	}
+	return s.TokenEndpointAuthMethod
+}
+
+// SetTokenEndpointAuthMethod implements TokenEndpointAuthMethodSession for DefaultSession.
+func (s *DefaultSession) SetTokenEndpointAuthMethod(method string) {
+	s.TokenEndpointAuthMethod = method
 }

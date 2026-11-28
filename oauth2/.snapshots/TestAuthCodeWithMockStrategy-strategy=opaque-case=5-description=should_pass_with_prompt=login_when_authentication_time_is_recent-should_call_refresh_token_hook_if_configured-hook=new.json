@@ -31,7 +31,8 @@
     "exclude_not_before_claim": false,
     "allowed_top_level_claims": [],
     "mirror_top_level_claims": true,
-    "preserve_ext_claims": false
+    "preserve_ext_claims": false,
+    "token_endpoint_auth_method": "client_secret_basic"
   },
   "request": {
     "client_id": "app-client",

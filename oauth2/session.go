@@ -34,6 +34,9 @@ type Session struct {
 	AllowedTopLevelClaims  []string               `json:"allowed_top_level_claims"`
 	MirrorTopLevelClaims   bool                   `json:"mirror_top_level_claims"`
 	PreserveExtClaims      bool                   `json:"preserve_ext_claims"`
+	// TokenEndpointAuthMethod records the client's token endpoint authentication
+	// method at token issuance. It is empty for sessions that predate this field.
+	TokenEndpointAuthMethod string `json:"token_endpoint_auth_method,omitempty"`
 }
 
 func NewTestSession(t testing.TB, subject string) *Session {
@@ -215,4 +218,17 @@ func (s *Session) GetExtraClaims() map[string]interface{} {
 	}
 
 	return s.Extra
+}
+
+// GetTokenEndpointAuthMethod implements fosite.TokenEndpointAuthMethodSession for Session.
+func (s *Session) GetTokenEndpointAuthMethod() string {
+	if s == nil {
+		return ""
+	}
+	return s.TokenEndpointAuthMethod
+}
+
+// SetTokenEndpointAuthMethod implements fosite.TokenEndpointAuthMethodSession for Session.
+func (s *Session) SetTokenEndpointAuthMethod(method string) {
+	s.TokenEndpointAuthMethod = method
 }

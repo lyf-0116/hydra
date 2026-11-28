@@ -296,6 +296,23 @@ func (f *Fosite) checkClientSecret(ctx context.Context, client Client, clientSec
 	return err
 }
 
+// TokenEndpointAuthMethodForClient returns the effective token endpoint
+// authentication method of the client, or an empty string if the client is nil.
+func TokenEndpointAuthMethodForClient(client Client) string {
+	if client == nil {
+		return ""
+	}
+	if oidcClient, ok := client.(OpenIDConnectClient); ok {
+		if method := oidcClient.GetTokenEndpointAuthMethod(); method != "" {
+			return method
+		}
+	}
+	if client.IsPublic() {
+		return "none"
+	}
+	return "client_secret_basic"
+}
+
 func findPublicKey(t *jwt.Token, set *jose.JSONWebKeySet, expectsRSAKey bool) (interface{}, error) {
 	keys := set.Keys
 	if len(keys) == 0 {
